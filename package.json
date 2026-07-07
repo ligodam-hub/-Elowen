@@ -1,0 +1,29 @@
+{
+  "name": "elowen",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Elowen - a browser-based 3D natural-fantasy roguelite shooter built with Three.js.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [
+    "threejs",
+    "vite",
+    "typescript",
+    "game",
+    "roguelite"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "three": "^0.185.1"
+  },
+  "devDependencies": {
+    "@types/three": "^0.185.0",
+    "typescript": "^6.0.3",
+    "vite": "^8.1.3"
+  }
+}
