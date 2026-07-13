@@ -17,6 +17,7 @@ import {
   WAVE_DEFINITIONS,
   xpForLevel,
 } from "./data";
+import { ModelLibrary } from "./modelLibrary";
 import type {
   DropKind,
   EnemyDefinition,
@@ -57,6 +58,7 @@ interface ProjectileState {
   damage: number;
   pierce: number;
   homing: number;
+  hitEnemies: Set<EnemyState>;
 }
 
 interface PickupState {
@@ -93,9 +95,11 @@ interface RunStats {
 
 interface PlayerState {
   group: THREE.Group;
-  body: THREE.Mesh;
-  weapon: THREE.Group;
+  body: THREE.Object3D;
+  weapon: THREE.Object3D;
   aura: THREE.Mesh;
+  bodyRestPosition: THREE.Vector3;
+  weaponRestPosition: THREE.Vector3;
   health: number;
   maxHealth: number;
   level: number;
@@ -130,6 +134,9 @@ interface PlayerState {
   wardCharges: number;
   hurtFlash: number;
   magnetBoostTimer: number;
+  animationClock: number;
+  motionBlend: number;
+  recoil: number;
 }
 
 const ENEMY_BY_ID = Object.fromEntries(
@@ -142,6 +149,8 @@ const UPGRADE_BY_ID = Object.fromEntries(
 
 const TEMP_VECTOR = new THREE.Vector3();
 const TEMP_VECTOR_2 = new THREE.Vector3();
+const TEMP_QUATERNION = new THREE.Quaternion();
+const PROJECTILE_FORWARD = new THREE.Vector3(1, 0, 0);
 const UP_AXIS = new THREE.Vector3(0, 1, 0);
 const ARENA_ALTAR = new THREE.Vector3(0, 0, -6);
 
@@ -214,6 +223,7 @@ export class ElowenGame {
     private readonly container: HTMLElement,
     private readonly ui: GameUI,
     settings: Settings,
+    private readonly modelLibrary: ModelLibrary,
   ) {
     this.settings = settings;
 
@@ -404,18 +414,7 @@ export class ElowenGame {
     arenaRing.position.y = 0.02;
     this.worldGroup.add(arenaRing);
 
-    const altar = new THREE.Group();
-    const altarBase = new THREE.Mesh(
-      new THREE.CylinderGeometry(2.4, 2.8, 0.8, 8),
-      this.materials.stone,
-    );
-    const altarRune = new THREE.Mesh(
-      new THREE.TorusGeometry(1.9, 0.12, 8, 24),
-      this.materials.amberGlow,
-    );
-    altarRune.rotation.x = Math.PI / 2;
-    altarRune.position.y = 0.48;
-    altar.add(altarBase, altarRune);
+    const altar = this.modelLibrary.cloneEnvironment("altarShrine") ?? createProceduralAltar(this.materials);
     altar.position.copy(ARENA_ALTAR);
     this.worldGroup.add(altar);
 
@@ -430,10 +429,14 @@ export class ElowenGame {
       { x: -14, z: -10, radius: 2 },
     ];
 
-    for (const obstacle of obstacleLayout) {
-      const mesh = createRuinsCluster(this.materials);
+    for (const [index, obstacle] of obstacleLayout.entries()) {
+      const mesh =
+        index % 3 === 1
+          ? this.modelLibrary.cloneEnvironment("rootArch") ?? createRuinsCluster(this.materials)
+          : this.modelLibrary.cloneEnvironment("ruinsPillar") ?? createRuinsCluster(this.materials);
       mesh.position.set(obstacle.x, 0, obstacle.z);
-      mesh.scale.setScalar(0.9 + obstacle.radius * 0.18);
+      mesh.scale.multiplyScalar(0.82 + obstacle.radius * 0.18);
+      mesh.rotation.y = Math.random() * Math.PI * 2;
       this.worldGroup.add(mesh);
       this.obstacleStates.push({
         position: new THREE.Vector3(obstacle.x, 0, obstacle.z),
@@ -441,39 +444,43 @@ export class ElowenGame {
       });
     }
 
-    for (let index = 0; index < 36; index += 1) {
-      const angle = (index / 36) * Math.PI * 2;
+    for (let index = 0; index < 20; index += 1) {
+      const angle = (index / 20) * Math.PI * 2;
       const radius = GAME_CONFIG.worldRadius + randRange(-0.2, 0.6);
-      const stone = new THREE.Mesh(
-        new THREE.BoxGeometry(randRange(0.5, 1.2), randRange(1.2, 2.6), randRange(0.5, 1)),
-        this.materials.stone.clone(),
-      );
-      stone.position.set(Math.cos(angle) * radius, stone.scale.y * 0.4, Math.sin(angle) * radius);
+      const stone =
+        this.modelLibrary.cloneEnvironment("standingStone") ??
+        new THREE.Mesh(
+          new THREE.BoxGeometry(randRange(0.5, 1.2), randRange(1.2, 2.6), randRange(0.5, 1)),
+          this.materials.stone.clone(),
+        );
+      stone.position.set(Math.cos(angle) * radius, 0, Math.sin(angle) * radius);
+      stone.scale.multiplyScalar(randRange(0.7, 1.18));
       stone.rotation.y = angle;
       stone.rotation.z = randRange(-0.22, 0.22);
       this.worldGroup.add(stone);
     }
 
     for (let index = 0; index < 48; index += 1) {
-      const plant = createForestPlant(this.materials);
+      const plant =
+        index % 8 === 0
+          ? this.modelLibrary.cloneEnvironment("rootArch") ?? createForestPlant(this.materials)
+          : createForestPlant(this.materials);
       const point = randomPointInArena(GAME_CONFIG.worldRadius - 2);
       if (point.length() < 4 || point.distanceTo(ARENA_ALTAR) < 4) {
         continue;
       }
       plant.position.set(point.x, 0.05, point.z);
       plant.rotation.y = Math.random() * Math.PI * 2;
+      if (index % 8 === 0) {
+        plant.scale.multiplyScalar(randRange(0.6, 0.85));
+      }
       this.worldGroup.add(plant);
     }
   }
 
   private createPlayer(): PlayerState {
     const group = new THREE.Group();
-    const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.5, 0.8, 4, 8), this.materials.playerBody);
-    body.position.y = 1.1;
-
-    const cloak = new THREE.Mesh(new THREE.ConeGeometry(0.95, 1.6, 8), this.materials.playerCloak);
-    cloak.position.y = 0.8;
-    cloak.rotation.y = Math.PI / 8;
+    const body = new THREE.Group();
 
     const aura = new THREE.Mesh(
       new THREE.RingGeometry(0.7, 1.08, 28),
@@ -483,28 +490,49 @@ export class ElowenGame {
     aura.position.y = 0.05;
 
     const weapon = new THREE.Group();
-    const cannonBody = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.14, 0.22, 1.4, 8),
-      this.materials.weaponWood,
-    );
-    cannonBody.rotation.z = Math.PI / 2;
-    cannonBody.position.set(0.82, 1.25, 0);
+    const playerModel = this.modelLibrary.clonePlayer();
+    if (playerModel) {
+      body.add(playerModel);
+      weapon.position.set(0.4, 1.4, 0.78);
+    } else {
+      const coreBody = new THREE.Mesh(
+        new THREE.CapsuleGeometry(0.5, 0.8, 4, 8),
+        this.materials.playerBody,
+      );
+      coreBody.position.y = 1.1;
 
-    const cannonBloom = new THREE.Mesh(
-      new THREE.ConeGeometry(0.25, 0.45, 8),
-      this.materials.amberGlow,
-    );
-    cannonBloom.rotation.z = -Math.PI / 2;
-    cannonBloom.position.set(1.54, 1.25, 0);
+      const cloak = new THREE.Mesh(
+        new THREE.ConeGeometry(0.95, 1.6, 8),
+        this.materials.playerCloak,
+      );
+      cloak.position.y = 0.8;
+      cloak.rotation.y = Math.PI / 8;
 
-    const seedCore = new THREE.Mesh(
-      new THREE.SphereGeometry(0.22, 12, 12),
-      this.materials.tealGlow,
-    );
-    seedCore.position.set(0, 1.55, 0);
+      const cannonBody = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.14, 0.22, 1.4, 8),
+        this.materials.weaponWood,
+      );
+      cannonBody.rotation.z = Math.PI / 2;
+      cannonBody.position.set(0.82, 1.25, 0);
 
-    weapon.add(cannonBody, cannonBloom);
-    group.add(body, cloak, aura, weapon, seedCore);
+      const cannonBloom = new THREE.Mesh(
+        new THREE.ConeGeometry(0.25, 0.45, 8),
+        this.materials.amberGlow,
+      );
+      cannonBloom.rotation.z = -Math.PI / 2;
+      cannonBloom.position.set(1.54, 1.25, 0);
+
+      const seedCore = new THREE.Mesh(
+        new THREE.SphereGeometry(0.22, 12, 12),
+        this.materials.tealGlow,
+      );
+      seedCore.position.set(0, 1.55, 0);
+
+      weapon.add(cannonBody, cannonBloom);
+      body.add(coreBody, cloak, seedCore);
+    }
+
+    group.add(body, aura, weapon);
     group.position.set(0, 0, 4);
 
     return {
@@ -512,6 +540,8 @@ export class ElowenGame {
       body,
       weapon,
       aura,
+      bodyRestPosition: body.position.clone(),
+      weaponRestPosition: weapon.position.clone(),
       health: GAME_CONFIG.playerBaseHealth,
       maxHealth: GAME_CONFIG.playerBaseHealth,
       level: 1,
@@ -546,6 +576,9 @@ export class ElowenGame {
       wardCharges: 0,
       hurtFlash: 0,
       magnetBoostTimer: 0,
+      animationClock: 0,
+      motionBlend: 0,
+      recoil: 0,
     };
   }
 
@@ -581,6 +614,15 @@ export class ElowenGame {
     this.player.magnetBoostTimer = 0;
     this.player.sporeTimer = 1.2;
     this.player.rootTimer = 1.9;
+    this.player.hurtFlash = 0;
+    this.player.animationClock = 0;
+    this.player.motionBlend = 0;
+    this.player.recoil = 0;
+    this.player.body.position.copy(this.player.bodyRestPosition);
+    this.player.body.rotation.set(0, 0, 0);
+    this.player.weapon.position.copy(this.player.weaponRestPosition);
+    this.player.weapon.rotation.set(0, 0, 0);
+    this.player.aura.scale.setScalar(1);
     this.aimPoint.set(0, 0, 0);
 
     for (const enemy of this.enemies) {
@@ -662,6 +704,7 @@ export class ElowenGame {
     this.player.invulnerableTimer = Math.max(0, this.player.invulnerableTimer - dt);
     this.player.hurtFlash = Math.max(0, this.player.hurtFlash - dt * 4);
     this.player.magnetBoostTimer = Math.max(0, this.player.magnetBoostTimer - dt);
+    this.player.recoil = Math.max(0, this.player.recoil - dt * 6.5);
     if (this.player.magnetBoostTimer === 0) {
       this.recalculatePlayerStats();
     }
@@ -728,6 +771,72 @@ export class ElowenGame {
         this.player.rootTimer = Math.max(2.2, 4.1 - this.player.rootLevel * 0.38);
       }
     }
+
+    this.updatePlayerMotion(dt, movement, velocity);
+  }
+
+  private updatePlayerMotion(
+    dt: number,
+    movement: { x: number; y: number },
+    velocity: THREE.Vector3,
+  ): void {
+    const dashActive = this.player.dashTimer > 0;
+    const speedRatio = THREE.MathUtils.clamp(
+      velocity.length() / Math.max(this.player.speed, 0.001),
+      0,
+      1.45,
+    );
+    const targetBlend = dashActive ? 1 : Math.min(1, speedRatio);
+    this.player.motionBlend = THREE.MathUtils.lerp(
+      this.player.motionBlend,
+      targetBlend,
+      1 - Math.exp(-dt * 10),
+    );
+    this.player.animationClock += dt * THREE.MathUtils.lerp(1.5, 7.1, this.player.motionBlend);
+
+    const stride = Math.sin(this.player.animationClock);
+    const strideHalf = Math.sin(this.player.animationClock * 0.5 + 0.65);
+    const breath = Math.sin(this.runTime * 2.2) * 0.024;
+    const sway = Math.cos(this.player.animationClock * 0.55 + 0.2) * this.player.motionBlend;
+    const hurtDip = this.player.hurtFlash * 0.04;
+    const dashLift = dashActive ? 0.05 : 0;
+
+    this.player.body.position.copy(this.player.bodyRestPosition);
+    this.player.body.position.y +=
+      breath + strideHalf * 0.055 * this.player.motionBlend + dashLift - hurtDip;
+
+    const lateralLean = THREE.MathUtils.clamp(movement.x, -1, 1) * 0.12;
+    const forwardLean =
+      THREE.MathUtils.clamp(movement.y, -1, 1) * 0.09 * (0.4 + this.player.motionBlend * 0.6);
+    const dashBank = dashActive
+      ? THREE.MathUtils.clamp(this.player.dashDirection.x * 0.16, -0.16, 0.16)
+      : 0;
+
+    this.player.body.rotation.x =
+      -0.04 -
+      forwardLean -
+      Math.abs(stride) * 0.055 * this.player.motionBlend +
+      this.player.recoil * 0.12 +
+      this.player.hurtFlash * 0.07;
+    this.player.body.rotation.z =
+      lateralLean +
+      dashBank +
+      sway * 0.04 -
+      this.player.hurtFlash * 0.08;
+
+    this.player.weapon.position.copy(this.player.weaponRestPosition);
+    this.player.weapon.position.y +=
+      0.03 + strideHalf * 0.04 * this.player.motionBlend + dashLift * 0.35;
+    this.player.weapon.position.x -= this.player.recoil * 0.12;
+    this.player.weapon.position.z += stride * 0.035 * this.player.motionBlend;
+    this.player.weapon.rotation.x =
+      this.player.recoil * 0.38 -
+      Math.abs(stride) * 0.05 * this.player.motionBlend -
+      (dashActive ? 0.08 : 0);
+    this.player.weapon.rotation.z = lateralLean * 0.45 + sway * 0.05;
+
+    const auraPulse = 1 + breath * 1.8 + this.player.motionBlend * 0.035 + this.player.hurtFlash * 0.08;
+    this.player.aura.scale.setScalar(auraPulse);
   }
 
   private updateSpawning(dt: number): void {
@@ -829,7 +938,10 @@ export class ElowenGame {
       this.resolveObstacleCollision(enemyPosition, enemy.def.radius);
       enemyPosition.y = 0;
 
-      enemy.mesh.rotation.y += dt * 1.2;
+      if (enemy.velocity.lengthSq() > 0.04) {
+        const targetRotation = Math.atan2(enemy.velocity.x, enemy.velocity.z);
+        enemy.mesh.rotation.y = lerpAngle(enemy.mesh.rotation.y, targetRotation, 0.14);
+      }
       enemy.mesh.scale.setScalar(1 + enemy.flash * 0.08);
 
       const collisionDistance = enemy.def.radius + this.player.radius;
@@ -879,8 +991,7 @@ export class ElowenGame {
 
       projectile.mesh.position.addScaledVector(projectile.velocity, dt);
       projectile.mesh.position.y = projectile.kind === "root" ? 0.35 : 0.95;
-      projectile.mesh.rotation.x += dt * 14;
-      projectile.mesh.rotation.y += dt * 6;
+      updateProjectileVisual(projectile, dt);
 
       if (projectile.mesh.position.length() > GAME_CONFIG.worldRadius + 4) {
         this.deactivateProjectile(projectile);
@@ -892,9 +1003,13 @@ export class ElowenGame {
           if (!enemy.active) {
             continue;
           }
+          if (projectile.hitEnemies.has(enemy)) {
+            continue;
+          }
           const hitDistance = projectile.radius + enemy.def.radius;
-          if (projectile.mesh.position.distanceTo(enemy.mesh.position) < hitDistance) {
+          if (distanceSquared2D(projectile.mesh.position, enemy.mesh.position) < hitDistance * hitDistance) {
             this.damageEnemy(enemy, this.rollDamage(projectile.damage));
+            projectile.hitEnemies.add(enemy);
             projectile.pierce -= 1;
             if (projectile.pierce < 0) {
               this.deactivateProjectile(projectile);
@@ -902,7 +1017,10 @@ export class ElowenGame {
             }
           }
         }
-      } else if (projectile.mesh.position.distanceTo(playerPosition) < projectile.radius + this.player.radius) {
+      } else if (
+        distanceSquared2D(projectile.mesh.position, playerPosition) <
+        (projectile.radius + this.player.radius) * (projectile.radius + this.player.radius)
+      ) {
         this.damagePlayer(projectile.damage);
         this.deactivateProjectile(projectile);
       }
@@ -1074,6 +1192,7 @@ export class ElowenGame {
       projectile.pierce = this.player.pierce;
       projectile.homing = 0;
     }
+    this.player.recoil = Math.max(this.player.recoil, 1);
     this.audio.play("shoot");
   }
 
@@ -1093,6 +1212,7 @@ export class ElowenGame {
       projectile.pierce = 0;
       projectile.homing = 2.8;
     }
+    this.player.recoil = Math.max(this.player.recoil, 0.35);
   }
 
   private triggerRootBurst(): void {
@@ -1109,6 +1229,7 @@ export class ElowenGame {
       projectile.pierce = 1;
       projectile.homing = 0;
     }
+    this.player.recoil = Math.max(this.player.recoil, 0.55);
   }
 
   private emitEnemyShockwave(
@@ -1529,7 +1650,7 @@ export class ElowenGame {
     }
 
     const def = ENEMY_BY_ID[enemyId];
-    const mesh = createEnemyMesh(def, this.materials);
+    const mesh = this.modelLibrary.cloneEnemy(def.id) ?? createEnemyMesh(def, this.materials);
     mesh.visible = false;
     this.enemyGroup.add(mesh);
     const state: EnemyState = {
@@ -1559,6 +1680,7 @@ export class ElowenGame {
     if (existing) {
       existing.active = true;
       existing.mesh.visible = true;
+      existing.hitEnemies.clear();
       return existing;
     }
 
@@ -1576,6 +1698,7 @@ export class ElowenGame {
       damage: 0,
       pierce: 0,
       homing: 0,
+      hitEnemies: new Set<EnemyState>(),
     };
     this.projectiles.push(state);
     return state;
@@ -1584,6 +1707,7 @@ export class ElowenGame {
   private deactivateProjectile(projectile: ProjectileState): void {
     projectile.active = false;
     projectile.mesh.visible = false;
+    projectile.hitEnemies.clear();
   }
 
   private obtainPickup(kind: DropKind): PickupState {
@@ -1592,7 +1716,7 @@ export class ElowenGame {
       return existing;
     }
 
-    const mesh = createPickupMesh(kind, this.materials);
+    const mesh = this.modelLibrary.clonePickup(kind) ?? createPickupMesh(kind, this.materials);
     mesh.visible = false;
     this.pickupGroup.add(mesh);
     const state: PickupState = {
@@ -1722,6 +1846,24 @@ function createMaterialSet(glowTexture: THREE.Texture, groundTexture: THREE.Text
   };
 }
 
+function createProceduralAltar(
+  materials: ReturnType<typeof createMaterialSet>,
+): THREE.Group {
+  const altar = new THREE.Group();
+  const altarBase = new THREE.Mesh(
+    new THREE.CylinderGeometry(2.4, 2.8, 0.8, 8),
+    materials.stone,
+  );
+  const altarRune = new THREE.Mesh(
+    new THREE.TorusGeometry(1.9, 0.12, 8, 24),
+    materials.amberGlow,
+  );
+  altarRune.rotation.x = Math.PI / 2;
+  altarRune.position.y = 0.48;
+  altar.add(altarBase, altarRune);
+  return altar;
+}
+
 function createEnemyMesh(def: EnemyDefinition, materials: ReturnType<typeof createMaterialSet>): THREE.Group {
   const group = new THREE.Group();
   const bodyMaterial = new THREE.MeshStandardMaterial({
@@ -1780,25 +1922,234 @@ function createProjectileMesh(
   materials: ReturnType<typeof createMaterialSet>,
 ): THREE.Object3D {
   if (kind === "thorn") {
-    const mesh = new THREE.Mesh(new THREE.ConeGeometry(0.15, 0.9, 6), materials.leaf.clone());
-    mesh.rotation.z = -Math.PI / 2;
-    return mesh;
+    const group = new THREE.Group();
+    const shaft = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.05, 0.075, 0.7, 6),
+      materials.weaponWood.clone(),
+    );
+    shaft.rotation.z = Math.PI / 2;
+
+    const thornTip = new THREE.Mesh(
+      new THREE.ConeGeometry(0.13, 0.44, 6),
+      materials.amberGlow.clone(),
+    );
+    thornTip.rotation.z = -Math.PI / 2;
+    thornTip.position.x = 0.47;
+
+    const thornBase = new THREE.Mesh(
+      new THREE.ConeGeometry(0.11, 0.24, 5),
+      materials.bark.clone(),
+    );
+    thornBase.rotation.z = Math.PI / 2;
+    thornBase.position.x = -0.34;
+
+    const finA = new THREE.Mesh(new THREE.ConeGeometry(0.095, 0.3, 5), materials.leaf.clone());
+    finA.position.set(-0.05, 0.15, 0);
+    finA.rotation.z = 0.75;
+    const finB = finA.clone();
+    finB.position.y *= -1;
+    finB.rotation.z *= -1;
+
+    const runeRing = new THREE.Mesh(
+      new THREE.TorusGeometry(0.11, 0.028, 6, 14),
+      materials.tealGlow.clone(),
+    );
+    runeRing.rotation.y = Math.PI / 2;
+    runeRing.position.x = 0.18;
+
+    group.add(
+      shaft,
+      thornTip,
+      thornBase,
+      finA,
+      finB,
+      runeRing,
+      createProjectileGlow(materials, 0xa7f5cf, 0.74, 0.34),
+    );
+    return group;
   }
   if (kind === "spore") {
-    return new THREE.Mesh(new THREE.SphereGeometry(0.24, 8, 8), materials.tealGlow.clone());
+    const group = new THREE.Group();
+    const shellMaterial = materials.spirit.clone();
+    shellMaterial.transparent = true;
+    shellMaterial.opacity = 0.52;
+
+    const shell = new THREE.Mesh(new THREE.SphereGeometry(0.28, 10, 10), shellMaterial);
+    const core = new THREE.Mesh(new THREE.IcosahedronGeometry(0.15, 0), materials.tealGlow.clone());
+    const haloRing = new THREE.Mesh(
+      new THREE.TorusGeometry(0.22, 0.035, 6, 16),
+      materials.leaf.clone(),
+    );
+    haloRing.rotation.x = Math.PI / 2;
+    haloRing.rotation.z = 0.35;
+
+    const moteA = new THREE.Mesh(new THREE.SphereGeometry(0.05, 6, 6), materials.amberGlow.clone());
+    moteA.position.set(0.19, 0.1, -0.08);
+    const moteB = moteA.clone();
+    moteB.position.set(-0.16, -0.12, 0.12);
+    const moteC = new THREE.Mesh(new THREE.SphereGeometry(0.04, 6, 6), materials.spirit.clone());
+    moteC.position.set(0.02, 0.2, 0.18);
+
+    group.add(
+      shell,
+      core,
+      haloRing,
+      moteA,
+      moteB,
+      moteC,
+      createProjectileGlow(materials, 0x9fffe7, 0.94, 0.48),
+    );
+    return group;
   }
   if (kind === "root") {
-    const mesh = new THREE.Mesh(new THREE.ConeGeometry(0.18, 0.95, 5), materials.bark.clone());
-    mesh.rotation.x = Math.PI / 2;
-    return mesh;
+    const group = new THREE.Group();
+    const rootTip = new THREE.Mesh(
+      new THREE.ConeGeometry(0.17, 0.56, 5),
+      materials.bark.clone(),
+    );
+    rootTip.rotation.z = -Math.PI / 2;
+    rootTip.position.x = 0.28;
+
+    const branchA = new THREE.Mesh(
+      new THREE.ConeGeometry(0.11, 0.52, 5),
+      materials.bark.clone(),
+    );
+    branchA.position.set(0.05, 0.1, 0);
+    branchA.rotation.z = -0.95;
+
+    const branchB = branchA.clone();
+    branchB.position.y *= -1;
+    branchB.rotation.z *= -1;
+
+    const splinter = new THREE.Mesh(
+      new THREE.ConeGeometry(0.08, 0.34, 4),
+      materials.leaf.clone(),
+    );
+    splinter.position.set(-0.12, 0, 0.09);
+    splinter.rotation.y = Math.PI / 2;
+    splinter.rotation.z = Math.PI / 2;
+
+    const coreRing = new THREE.Mesh(
+      new THREE.TorusGeometry(0.1, 0.03, 5, 12),
+      materials.amberGlow.clone(),
+    );
+    coreRing.rotation.y = Math.PI / 2;
+    coreRing.position.x = 0.02;
+
+    group.add(
+      rootTip,
+      branchA,
+      branchB,
+      splinter,
+      coreRing,
+      createProjectileGlow(materials, 0xe5c07a, 0.68, 0.3),
+    );
+    return group;
+  }
+  if (kind === "enemyBolt") {
+    const group = new THREE.Group();
+    const shardMaterial = materials.amberGlow.clone();
+    shardMaterial.emissiveIntensity = 1.35;
+
+    const shard = new THREE.Mesh(new THREE.OctahedronGeometry(0.17, 0), shardMaterial);
+    shard.scale.set(1.9, 0.8, 0.8);
+    shard.rotation.z = Math.PI / 4;
+
+    const wingA = new THREE.Mesh(new THREE.ConeGeometry(0.07, 0.24, 4), materials.bark.clone());
+    wingA.position.set(-0.1, 0.12, 0);
+    wingA.rotation.z = 0.8;
+    const wingB = wingA.clone();
+    wingB.position.y *= -1;
+    wingB.rotation.z *= -1;
+
+    const emberRing = new THREE.Mesh(
+      new THREE.TorusGeometry(0.09, 0.022, 5, 12),
+      materials.spirit.clone(),
+    );
+    emberRing.rotation.y = Math.PI / 2;
+    emberRing.position.x = -0.02;
+
+    group.add(
+      shard,
+      wingA,
+      wingB,
+      emberRing,
+      createProjectileGlow(materials, 0xf4b978, 0.7, 0.36),
+    );
+    return group;
   }
   if (kind === "bossSeed") {
-    return new THREE.Mesh(new THREE.IcosahedronGeometry(0.25, 0), materials.amberGlow.clone());
+    const group = new THREE.Group();
+    const core = new THREE.Mesh(new THREE.IcosahedronGeometry(0.22, 0), materials.amberGlow.clone());
+    const shell = new THREE.Mesh(new THREE.OctahedronGeometry(0.32, 0), materials.spirit.clone());
+    shell.scale.set(1.1, 0.95, 1.1);
+
+    const crown = new THREE.Mesh(
+      new THREE.TorusGeometry(0.18, 0.04, 6, 16),
+      materials.bark.clone(),
+    );
+    crown.rotation.x = Math.PI / 2;
+    crown.rotation.z = 0.38;
+
+    const thornA = new THREE.Mesh(new THREE.ConeGeometry(0.085, 0.28, 4), materials.bark.clone());
+    thornA.position.set(0.2, 0.08, 0);
+    thornA.rotation.z = -0.88;
+    const thornB = thornA.clone();
+    thornB.position.set(-0.2, -0.08, 0.02);
+    thornB.rotation.z = thornA.rotation.z + Math.PI;
+
+    group.add(
+      shell,
+      core,
+      crown,
+      thornA,
+      thornB,
+      createProjectileGlow(materials, 0xffca83, 0.9, 0.52),
+    );
+    return group;
   }
   return new THREE.Mesh(
     new THREE.SphereGeometry(friendly ? 0.22 : 0.18, 8, 8),
     friendly ? materials.tealGlow.clone() : materials.spirit.clone(),
   );
+}
+
+function createProjectileGlow(
+  materials: ReturnType<typeof createMaterialSet>,
+  color: number,
+  scale: number,
+  opacity: number,
+): THREE.Sprite {
+  const spriteMaterial = materials.glowSprite.clone();
+  spriteMaterial.color = new THREE.Color(color);
+  spriteMaterial.opacity = opacity;
+  const glow = new THREE.Sprite(spriteMaterial);
+  glow.scale.setScalar(scale);
+  return glow;
+}
+
+function updateProjectileVisual(projectile: ProjectileState, dt: number): void {
+  if (projectile.kind === "spore") {
+    projectile.mesh.rotation.y += dt * 4.8;
+    projectile.mesh.rotation.z += dt * 2.6;
+    return;
+  }
+
+  if (projectile.kind === "bossSeed") {
+    projectile.mesh.rotation.x += dt * 2.6;
+    projectile.mesh.rotation.y += dt * 4.4;
+    return;
+  }
+
+  if (projectile.velocity.lengthSq() <= 0.0001) {
+    return;
+  }
+
+  TEMP_QUATERNION.setFromUnitVectors(
+    PROJECTILE_FORWARD,
+    TEMP_VECTOR_2.copy(projectile.velocity).normalize(),
+  );
+  projectile.mesh.quaternion.copy(TEMP_QUATERNION);
 }
 
 function createPickupMesh(kind: DropKind, materials: ReturnType<typeof createMaterialSet>): THREE.Group {
@@ -1900,6 +2251,17 @@ function createGlowTexture(): THREE.CanvasTexture {
   context.fillStyle = gradient;
   context.fillRect(0, 0, 128, 128);
   return new THREE.CanvasTexture(canvas);
+}
+
+function lerpAngle(current: number, target: number, alpha: number): number {
+  const delta = Math.atan2(Math.sin(target - current), Math.cos(target - current));
+  return current + delta * alpha;
+}
+
+function distanceSquared2D(a: THREE.Vector3, b: THREE.Vector3): number {
+  const dx = a.x - b.x;
+  const dz = a.z - b.z;
+  return dx * dx + dz * dz;
 }
 
 function findSpawnPoint(

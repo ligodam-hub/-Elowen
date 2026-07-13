@@ -48,6 +48,15 @@ interface UiCallbacks {
   onSettingsChange: (settings: Settings) => void;
 }
 
+type MenuPanel = "none" | "controls" | "settings";
+
+interface SettingsFormRefs {
+  root: HTMLElement;
+  volumeInput: HTMLInputElement;
+  sensitivityInput: HTMLInputElement;
+  qualitySelect: HTMLSelectElement;
+}
+
 const noopCallbacks: UiCallbacks = {
   onStart: () => undefined,
   onResume: () => undefined,
@@ -60,10 +69,17 @@ const noopCallbacks: UiCallbacks = {
 export class GameUI {
   private callbacks: UiCallbacks = noopCallbacks;
   private phase: GamePhase = "menu";
+  private menuPanel: MenuPanel = "none";
+  private pauseSettingsOpen = false;
 
   private readonly startScreen: HTMLElement;
+  private readonly menuDrawer: HTMLElement;
+  private readonly menuDrawerBackdrop: HTMLButtonElement;
+  private readonly menuPanelSections: HTMLElement[];
+  private readonly railButtons: HTMLButtonElement[];
   private readonly hud: HTMLElement;
   private readonly pauseOverlay: HTMLElement;
+  private readonly pauseSettingsSheet: HTMLElement;
   private readonly upgradeOverlay: HTMLElement;
   private readonly resultOverlay: HTMLElement;
   private readonly crosshair: HTMLElement;
@@ -87,9 +103,7 @@ export class GameUI {
   private readonly killsText: HTMLElement;
   private readonly comboText: HTMLElement;
   private readonly levelText: HTMLElement;
-  private readonly volumeInput: HTMLInputElement;
-  private readonly sensitivityInput: HTMLInputElement;
-  private readonly qualitySelect: HTMLSelectElement;
+  private readonly settingsForms: SettingsFormRefs[];
 
   constructor(
     private readonly root: HTMLElement,
@@ -98,8 +112,15 @@ export class GameUI {
     root.innerHTML = this.renderShell();
 
     this.startScreen = this.mustQuery(".start-screen");
+    this.menuDrawer = this.mustQuery(".menu-drawer");
+    this.menuDrawerBackdrop = this.mustQuery(".menu-drawer-backdrop") as HTMLButtonElement;
+    this.menuPanelSections = Array.from(
+      this.root.querySelectorAll<HTMLElement>("[data-menu-panel-view]"),
+    );
+    this.railButtons = Array.from(this.root.querySelectorAll<HTMLButtonElement>("[data-rail-panel]"));
     this.hud = this.mustQuery(".hud");
     this.pauseOverlay = this.mustQuery(".pause-overlay");
+    this.pauseSettingsSheet = this.mustQuery(".pause-settings-sheet");
     this.upgradeOverlay = this.mustQuery(".upgrade-overlay");
     this.resultOverlay = this.mustQuery(".result-overlay");
     this.crosshair = this.mustQuery(".crosshair");
@@ -123,14 +144,12 @@ export class GameUI {
     this.killsText = this.mustQuery("[data-hud='kills']");
     this.comboText = this.mustQuery("[data-hud='combo']");
     this.levelText = this.mustQuery("[data-hud='level']");
-    this.volumeInput = this.mustQuery("[name='volume']") as HTMLInputElement;
-    this.sensitivityInput = this.mustQuery(
-      "[name='mouseSensitivity']",
-    ) as HTMLInputElement;
-    this.qualitySelect = this.mustQuery("[name='quality']") as HTMLSelectElement;
+    this.settingsForms = this.collectSettingsForms();
 
     this.bindStaticEvents();
     this.applySettings(settings);
+    this.setMenuPanel("none");
+    this.setPauseSettingsOpen(false);
     this.setPhase("menu");
   }
 
@@ -144,14 +163,22 @@ export class GameUI {
 
   applySettings(settings: Settings): void {
     this.settings = settings;
-    this.volumeInput.value = String(settings.volume);
-    this.sensitivityInput.value = String(settings.mouseSensitivity);
-    this.qualitySelect.value = settings.quality;
+    for (const form of this.settingsForms) {
+      form.volumeInput.value = String(settings.volume);
+      form.sensitivityInput.value = String(settings.mouseSensitivity);
+      form.qualitySelect.value = settings.quality;
+    }
   }
 
   setPhase(phase: GamePhase): void {
     this.phase = phase;
     this.root.dataset.phase = phase;
+    if (phase !== "menu") {
+      this.setMenuPanel("none");
+    }
+    if (phase !== "paused") {
+      this.setPauseSettingsOpen(false);
+    }
     this.startScreen.classList.toggle("is-visible", phase === "menu");
     this.hud.classList.toggle("is-visible", phase !== "menu");
     this.pauseOverlay.classList.toggle("is-visible", phase === "paused");
@@ -243,83 +270,236 @@ export class GameUI {
 
   private bindStaticEvents(): void {
     this.mustQuery("[data-action='start']").addEventListener("click", () => {
-      this.callbacks.onStart();
+      this.startRunFromMenu();
     });
     this.mustQuery("[data-action='resume']").addEventListener("click", () => {
+      this.setPauseSettingsOpen(false);
       this.callbacks.onResume();
     });
     this.root.querySelectorAll<HTMLElement>("[data-action='restart']").forEach((button) => {
       button.addEventListener("click", () => this.callbacks.onRestart());
     });
     this.root.querySelectorAll<HTMLElement>("[data-action='menu']").forEach((button) => {
-      button.addEventListener("click", () => this.callbacks.onBackToMenu());
+      button.addEventListener("click", () => {
+        this.setPauseSettingsOpen(false);
+        this.callbacks.onBackToMenu();
+      });
     });
+    this.root.querySelectorAll<HTMLElement>("[data-action='open-controls']").forEach((button) => {
+      button.addEventListener("click", () => this.setMenuPanel("controls"));
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-action='open-settings']").forEach((button) => {
+      button.addEventListener("click", () => this.setMenuPanel("settings"));
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-action='close-menu-panel']").forEach((button) => {
+      button.addEventListener("click", () => this.setMenuPanel("none"));
+    });
+    this.root
+      .querySelectorAll<HTMLElement>("[data-action='toggle-pause-settings']")
+      .forEach((button) => {
+        button.addEventListener("click", () => {
+          this.setPauseSettingsOpen(!this.pauseSettingsOpen);
+        });
+      });
+    this.root
+      .querySelectorAll<HTMLElement>("[data-action='close-pause-settings']")
+      .forEach((button) => {
+        button.addEventListener("click", () => this.setPauseSettingsOpen(false));
+      });
 
-    const emitSettings = (): void => {
-      const next: Settings = {
-        volume: Number(this.volumeInput.value),
-        mouseSensitivity: Number(this.sensitivityInput.value),
-        quality: this.qualitySelect.value as Settings["quality"],
+    for (const form of this.settingsForms) {
+      const emitSettings = (): void => {
+        const next: Settings = {
+          volume: Number(form.volumeInput.value),
+          mouseSensitivity: Number(form.sensitivityInput.value),
+          quality: form.qualitySelect.value as Settings["quality"],
+        };
+        this.applySettings(next);
+        this.callbacks.onSettingsChange(next);
       };
-      this.settings = next;
-      this.callbacks.onSettingsChange(next);
-    };
 
-    this.volumeInput.addEventListener("input", emitSettings);
-    this.sensitivityInput.addEventListener("input", emitSettings);
-    this.qualitySelect.addEventListener("change", emitSettings);
+      form.volumeInput.addEventListener("input", emitSettings);
+      form.sensitivityInput.addEventListener("input", emitSettings);
+      form.qualitySelect.addEventListener("change", emitSettings);
+    }
+
+    window.addEventListener("keydown", this.handleWindowKeyDown);
+  }
+
+  private readonly handleWindowKeyDown = (event: KeyboardEvent): void => {
+    if (this.phase === "menu") {
+      if (event.code === "Escape") {
+        if (this.menuPanel !== "none") {
+          this.setMenuPanel("none");
+        }
+        consumeUiHotkey(event);
+        return;
+      }
+      if (
+        event.code === "Enter" &&
+        this.menuPanel === "none" &&
+        !isInteractiveTarget(event.target)
+      ) {
+        this.startRunFromMenu();
+        consumeUiHotkey(event);
+      }
+      return;
+    }
+
+    if (this.phase === "paused" && event.code === "Escape" && this.pauseSettingsOpen) {
+      this.setPauseSettingsOpen(false);
+      consumeUiHotkey(event);
+    }
+  };
+
+  private startRunFromMenu(): void {
+    this.setMenuPanel("none");
+    this.callbacks.onStart();
+  }
+
+  private setMenuPanel(panel: MenuPanel): void {
+    this.menuPanel = panel;
+    this.startScreen.dataset.menuPanel = panel;
+    const isOpen = panel !== "none";
+    this.menuDrawer.classList.toggle("is-open", isOpen);
+    this.menuDrawerBackdrop.classList.toggle("is-visible", isOpen);
+    this.menuDrawer.setAttribute("aria-hidden", String(!isOpen));
+    this.menuDrawerBackdrop.setAttribute("aria-hidden", String(!isOpen));
+
+    for (const section of this.menuPanelSections) {
+      const active = section.dataset.menuPanelView === panel;
+      section.classList.toggle("is-active", active);
+      section.setAttribute("aria-hidden", String(!active));
+    }
+
+    for (const button of this.railButtons) {
+      const active = button.dataset.railPanel === panel;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", String(active));
+    }
+  }
+
+  private setPauseSettingsOpen(open: boolean): void {
+    this.pauseSettingsOpen = open && this.phase === "paused";
+    this.pauseOverlay.classList.toggle("settings-open", this.pauseSettingsOpen);
+    this.pauseSettingsSheet.classList.toggle("is-open", this.pauseSettingsOpen);
+  }
+
+  private collectSettingsForms(): SettingsFormRefs[] {
+    return Array.from(this.root.querySelectorAll<HTMLElement>("[data-settings-form]")).map(
+      (form) => ({
+        root: form,
+        volumeInput: this.mustQueryWithin<HTMLInputElement>(form, "[name='volume']"),
+        sensitivityInput: this.mustQueryWithin<HTMLInputElement>(
+          form,
+          "[name='mouseSensitivity']",
+        ),
+        qualitySelect: this.mustQueryWithin<HTMLSelectElement>(form, "[name='quality']"),
+      }),
+    );
   }
 
   private renderShell(): string {
     return `
-      <section class="start-screen">
-        <div class="start-screen-art"></div>
-        <div class="screen-grid">
-          <div class="panel title-panel">
-            <div class="eyebrow">Forest Roguelite Shooter</div>
-            <h1>Elowen</h1>
-            <p class="subtitle">
-              驱动木灵秘炮，在森林遗迹中抵御孢潮与腐根，直到腐心古树倒下。
-            </p>
-            <div class="button-row">
-              <button class="primary-button" type="button" data-action="start">进入遗迹</button>
-            </div>
-            <div class="control-grid">
-              <div><span>移动</span><strong>WASD</strong></div>
-              <div><span>瞄准</span><strong>鼠标</strong></div>
-              <div><span>冲刺</span><strong>Space</strong></div>
-              <div><span>暂停</span><strong>Esc</strong></div>
-            </div>
-          </div>
+      <section class="start-screen" data-menu-panel="none">
+        <div class="start-screen-art" aria-hidden="true"></div>
+        <div class="start-screen-glow" aria-hidden="true"></div>
+        <div class="start-screen-fog" aria-hidden="true"></div>
+        <div class="start-screen-particles" aria-hidden="true"></div>
 
-          <div class="panel side-panel">
-            <h2>本局目标</h2>
-            <p>在单地图波次生存中成长，拾取掉落，完成升级构筑，并击败 Boss“腐心古树”。</p>
-            <div class="side-tags">
-              <span>自动射击</span>
-              <span>三选一升级</span>
-              <span>Boss 终局</span>
-              <span>桌面浏览器优先</span>
-            </div>
-            <h2>本地设置</h2>
-            <label class="setting-row">
-              <span>音量</span>
-              <input name="volume" type="range" min="0" max="1" step="0.05" />
-            </label>
-            <label class="setting-row">
-              <span>画质</span>
-              <select name="quality">
-                <option value="low">Low</option>
-                <option value="medium">Medium</option>
-                <option value="high">High</option>
-              </select>
-            </label>
-            <label class="setting-row">
-              <span>鼠标灵敏度</span>
-              <input name="mouseSensitivity" type="range" min="0.5" max="1.6" step="0.05" />
-            </label>
+        <div class="start-stage">
+          <div class="title-shrine">
+            <div class="eyebrow start-kicker">Forest Roguelite Shooter</div>
+            <h1>Elowen</h1>
           </div>
+          <p class="subtitle start-tagline">
+            驱动木灵秘炮，在森林遗迹中抵御神潮与腐根，直到腐心古树倒下。
+          </p>
+          <div class="menu-stack">
+            <button class="menu-stack-button menu-stack-button-primary" type="button" data-action="start">
+              进入遗迹
+            </button>
+            <button
+              class="menu-stack-button"
+              type="button"
+              data-action="open-controls"
+              data-rail-panel="controls"
+              aria-pressed="false"
+            >
+              操作说明
+            </button>
+            <button
+              class="menu-stack-button"
+              type="button"
+              data-action="open-settings"
+              data-rail-panel="settings"
+              aria-pressed="false"
+            >
+              设置
+            </button>
+          </div>
+          <p class="menu-stack-hint">按 <kbd>Enter</kbd> 直接开始</p>
         </div>
+
+        <button
+          class="menu-drawer-backdrop"
+          type="button"
+          data-action="close-menu-panel"
+          aria-label="关闭菜单面板"
+          aria-hidden="true"
+        ></button>
+
+        <aside class="menu-drawer" aria-hidden="true">
+          <div class="panel drawer-panel">
+            <section class="drawer-section" data-menu-panel-view="controls" aria-hidden="true">
+              <div class="drawer-head">
+                <div>
+                  <div class="eyebrow">Controls</div>
+                  <h2 class="drawer-title">进入遗迹前看一眼</h2>
+                </div>
+                <button
+                  class="drawer-close"
+                  type="button"
+                  data-action="close-menu-panel"
+                  aria-label="关闭操作面板"
+                >
+                  ×
+                </button>
+              </div>
+              <p>
+                WASD 穿行，鼠标牵引秘炮，Space 冲刺脱离包围，Esc 暂停调整节奏。
+              </p>
+              <div class="control-list">
+                <div class="control-row"><span>移动</span><strong>WASD</strong></div>
+                <div class="control-row"><span>瞄准</span><strong>鼠标</strong></div>
+                <div class="control-row"><span>冲刺</span><strong>Space</strong></div>
+                <div class="control-row"><span>暂停</span><strong>Esc</strong></div>
+              </div>
+              <p class="drawer-footnote">
+                击杀敌人拾取经验种子，升级时完成三选一构筑，撑到 Boss 出现并净化腐心古树。
+              </p>
+            </section>
+
+            <section class="drawer-section" data-menu-panel-view="settings" aria-hidden="true">
+              <div class="drawer-head">
+                <div>
+                  <div class="eyebrow">Settings</div>
+                  <h2 class="drawer-title">出发前调好手感</h2>
+                </div>
+                <button
+                  class="drawer-close"
+                  type="button"
+                  data-action="close-menu-panel"
+                  aria-label="关闭设置面板"
+                >
+                  ×
+                </button>
+              </div>
+              <p class="settings-panel-copy">这些设置会立即生效，并在本地保留到下次进入。</p>
+              ${this.renderSettingsForm("menu")}
+            </section>
+          </div>
+        </aside>
       </section>
 
       <section class="hud">
@@ -367,13 +547,28 @@ export class GameUI {
       </section>
 
       <section class="overlay pause-overlay">
-        <div class="panel modal-panel">
+        <div class="panel modal-panel pause-panel">
           <div class="eyebrow">Paused</div>
           <h2>林间静止</h2>
-          <p>暂停中。继续作战，或返回主界面调整构筑节奏。</p>
+          <p>暂停中。继续作战，或调一调设置后再回到战场。</p>
           <div class="button-row">
             <button class="primary-button" type="button" data-action="resume">继续</button>
+            <button class="secondary-button" type="button" data-action="toggle-pause-settings">设置</button>
             <button class="secondary-button" type="button" data-action="menu">返回主界面</button>
+          </div>
+          <div class="pause-settings-sheet">
+            <div class="pause-settings-head">
+              <strong>本地设置</strong>
+              <button
+                class="pause-settings-close"
+                type="button"
+                data-action="close-pause-settings"
+                aria-label="关闭暂停设置"
+              >
+                ×
+              </button>
+            </div>
+            ${this.renderSettingsForm("pause")}
           </div>
         </div>
       </section>
@@ -404,8 +599,40 @@ export class GameUI {
     `;
   }
 
+  private renderSettingsForm(context: "menu" | "pause"): string {
+    const titleClass = context === "pause" ? "setting-row pause-setting-row" : "setting-row";
+    return `
+      <div class="settings-form" data-settings-form="${context}">
+        <label class="${titleClass}">
+          <span>音量</span>
+          <input name="volume" type="range" min="0" max="1" step="0.05" />
+        </label>
+        <label class="${titleClass}">
+          <span>画质</span>
+          <select name="quality">
+            <option value="low">Low</option>
+            <option value="medium">Medium</option>
+            <option value="high">High</option>
+          </select>
+        </label>
+        <label class="${titleClass}">
+          <span>鼠标灵敏度</span>
+          <input name="mouseSensitivity" type="range" min="0.5" max="1.6" step="0.05" />
+        </label>
+      </div>
+    `;
+  }
+
   private mustQuery(selector: string): HTMLElement {
     const element = this.root.querySelector<HTMLElement>(selector);
+    if (!element) {
+      throw new Error(`Missing UI element: ${selector}`);
+    }
+    return element;
+  }
+
+  private mustQueryWithin<T extends HTMLElement>(root: ParentNode, selector: string): T {
+    const element = root.querySelector<T>(selector);
     if (!element) {
       throw new Error(`Missing UI element: ${selector}`);
     }
@@ -443,4 +670,24 @@ function iconSvg(icon: string): string {
     default:
       return `<svg ${common}><circle cx="32" cy="32" r="18" fill="#7ce0d0"/></svg>`;
   }
+}
+
+function menuActionIconSvg(icon: "controls" | "settings"): string {
+  const common = 'viewBox="0 0 64 64" aria-hidden="true"';
+  if (icon === "controls") {
+    return `<svg ${common}><circle cx="32" cy="32" r="19" fill="none" stroke="#d9e7c5" stroke-width="4"/><circle cx="32" cy="32" r="6" fill="#e4b66a"/><path d="M32 10v9M32 45v9M10 32h9M45 32h9" stroke="#7fe0cf" stroke-width="4" stroke-linecap="round"/></svg>`;
+  }
+  return `<svg ${common}><path d="M26 9h12l2 8 7 4 7-3 6 10-5 6v8l5 6-6 10-7-3-7 4-2 8H26l-2-8-7-4-7 3-6-10 5-6v-8l-5-6 6-10 7 3 7-4z" fill="#17332d"/><circle cx="32" cy="32" r="9" fill="none" stroke="#e4b66a" stroke-width="5"/><path d="M32 16v-5M32 53v-5M16 32h-5M53 32h-5M20 20l-4-4M48 48l-4-4M44 20l4-4M16 48l4-4" stroke="#8ee2d0" stroke-width="4" stroke-linecap="round"/></svg>`;
+}
+
+function consumeUiHotkey(event: KeyboardEvent): void {
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}
+
+function isInteractiveTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+  return Boolean(target.closest("button, input, select, textarea, [contenteditable='true']"));
 }

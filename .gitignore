@@ -4,3 +4,5 @@ dist
 *.log
 outputs
 work
+temp
+tripo_*
